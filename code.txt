@@ -1,0 +1,302 @@
+************************************************************************************* Section 1— Decision Tree *****************************************************************************
+
+var region = ROI;
+Map.addLayer(region, {color: 'blue'}, 'region');
+
+var start = '2023-04-01';
+var end = '2023-11-01';
+
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+
+  // Bits 10 and 11 are clouds and cirrus, respectively.
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+
+  // Both flags should be set to zero, indicating clear conditions.
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+      .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+
+  return image.updateMask(mask).divide(10000);
+}
+
+var s2CloudMasked = /*ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')*/
+                  l2a
+                  .filterDate(start, end)
+                  .filterBounds(region)
+                  // Pre-filter to get less cloudy granules.
+                  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 50))
+                  .map(maskS2clouds)
+
+var imgCount = s2CloudMasked.select('B2').count().clip(region);
+
+var visualization = {
+  min: 0.0,
+  max: 0.3,
+  bands: ['B11', 'B8', 'B4'],
+};
+
+
+Map.addLayer(s2CloudMasked.median().clip(region), visualization, 's2CloudMasked');
+
+
+var collection = s2CloudMasked
+
+var addNDVI = function(image){
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  return image.addBands(ndvi);
+};
+
+var ndvi_data = collection.map(addNDVI).select('NDVI');
+
+var addNDBI = function(image){
+  var ndbi = image.normalizedDifference(['B12', 'B8']).rename('NDBI');
+  return image.addBands(ndbi);
+};
+
+var ndbi_data = collection.map(addNDBI).select('NDBI');
+
+//WIF
+var addNDWI = function(image) {
+  var ndwi = image.normalizedDifference(['B3', 'B8']).rename('NDWI');
+  return image.addBands(ndwi);
+};
+var withdata = collection.map(addNDWI).select('NDWI')
+
+
+
+var withdata_wif = collection.map(function(image){
+  var ndwi = image.normalizedDifference(['B3', 'B8']).gt(0).rename('WIF');
+  return image.addBands(ndwi);
+});
+
+
+var S2_WIF = withdata_wif.select('WIF').sum().divide(imgCount).clip(region);
+var wifvis = {min: 0, max: 1.0, palette: ['#ffffff', '#00ce10', '#efff00', '#ff9b04', '#ff0808'],};
+
+
+//S1_VH
+var S1 = ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(region)
+.filter(ee.Filter.date(start,end))
+//print(S1)
+
+var img_sentinel1 = S1.filter(ee.Filter.eq('instrumentMode', 'IW'))
+                      .filter(ee.Filter.eq('orbitProperties_pass', 'ASCENDING'))
+                      .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+                      .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+                      .select(['VV', 'VH']);
+
+var imgVH = img_sentinel1.select('VH');
+var imgVV = img_sentinel1.select('VV');
+
+
+
+var asc_vh = imgVH.mean().float().clip(region);
+var asc_vv = imgVV.mean().float().clip(region);
+//"B12"
+var collection_B12 = collection.select('B11')
+var dataset_per100 = collection_B12.reduce(ee.Reducer.percentile([100])); 
+var dataset_per10 = collection_B12.reduce(ee.Reducer.percentile([10])); 
+var percent_filter = function(image) {var mask = image.gt(dataset_per10).and(image.lt(dataset_per100))
+  return image.updateMask(mask).rename('cB12');
+};
+var S2_B12 = collection_B12.map(percent_filter).mean().float().clip(region);
+//Map.addLayer(S2_B12, null, "S2_B12");
+
+//"NDWI"
+var collection_NDWI = withdata
+var dataset_per100_2 = collection_NDWI.reduce(ee.Reducer.percentile([100])); // 95
+var dataset_per10_2 = collection_NDWI.reduce(ee.Reducer.percentile([10])); // 85
+var percent_filter_2 = function(image) {
+  var mask = image.gt(dataset_per10_2).and(image.lt(dataset_per100_2))
+  return image.updateMask(mask).rename('cNDWI');
+};
+var S2_NDWI = collection_NDWI.map(percent_filter_2).mean().float().clip(region);
+Map.addLayer(S2_NDWI, {min:-0.2,max:0.3}, "S2_NDWI");
+
+
+// SDWI
+var sdwi = (asc_vh.multiply(asc_vv).multiply(ee.Image.constant(10))).log().subtract(ee.Image.constant(8)).rename('SDWI');
+
+
+
+
+var srtm = ee.Image("USGS/SRTMGL1_003");
+var elevation = srtm.select('elevation').clip(region);
+var slope = ee.Terrain.slope(elevation).reduce(ee.Reducer.mean()).rename('slope');
+
+
+
+var Coar = S2_WIF.gt(0.5)
+            .and(sdwi.gte(0.10))
+            .and(S2_NDWI.gt(0.12))
+            .and(asc_vh.lt(-18))
+            .and(S2_B12.lt(0.15))
+            .and(elevation.lte(30))
+            .and(slope.lte(20))
+Map.addLayer(Coar.clip(region).selfMask(),{'min': 0, 'max': 1, palette: ['00000000', 'blue']},"Coar");
+
+
+
+
+
+
+
+************************************************************************************* Section 2— Ensemble Learning Model*****************************************************************************
+
+
+var withRandom = sampleReg_.select(band).randomColumn('random');
+var train_set = withRandom.filter(ee.Filter.lt('random', 0.7));
+var val_set = withRandom.filter(ee.Filter.gte('random', 0.7));
+
+
+
+
+// SVM1
+var trainedClassifier_SVM1 = ee.Classifier.libsvm({
+  kernelType: 'RBF',
+  gamma: 0.5,
+  cost: 10
+}).train({
+  features: train_set,
+  classProperty: 'landcover',
+  inputProperties: bands,
+}).setOutputMode('PROBABILITY');
+
+
+var class_img1 = aaa.select(bands).clip(local_grid).classify(trainedClassifier_SVM1).reproject({
+                                                                            crs: 'EPSG:4326',
+                                                                            scale: 10
+                                                                          });
+class_img1 = class_img1.multiply(100);
+class_img1 = class_img1.uint8();
+
+
+// SVM2
+var trainedClassifier_SVM2 = ee.Classifier.libsvm({
+  kernelType: 'RBF',
+  gamma: 0.5,
+  cost: 10
+}).train({
+  features: train_set,
+  classProperty: 'landcover',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+
+var class_img2 = aaa.select(bands).clip(local_grid).classify(trainedClassifier_SVM2).reproject({
+                                                                            crs: 'EPSG:4326',
+                                                                            scale: 10
+                                                                          });
+                                                                          
+class_img2 = class_img2.multiply(100);
+class_img2 = class_img2.uint8();
+
+  // SVM3
+var trainedClassifier_SVM3 = ee.Classifier.libsvm({
+  kernelType: 'RBF',
+  gamma: 0.5,
+  cost: 10
+}).train({
+  features: train_set,
+  classProperty: 'landcover',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+
+var class_img7 = aaa.select(bands).clip(local_grid).classify(trainedClassifier_SVM3).reproject({
+                                                                            crs: 'EPSG:4326',
+                                                                            scale: 10
+                                                                          });
+                                                                          
+class_img7 = class_img7.multiply(100);
+class_img7 = class_img7.uint8();
+
+// RF1
+var trainedClassifier_RF1 = ee.Classifier.smileRandomForest(200).train({
+  features: train_set,
+  classProperty: 'landcover',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+
+var class_img3 = aaa.select(bands).clip(local_grid).classify(trainedClassifier_RF1).reproject({
+                                                                            crs: 'EPSG:4326',
+                                                                            scale: 10
+                                                                          }); 
+class_img3 = class_img3.multiply(100);
+class_img3 = class_img3.uint8();
+
+
+// RF2
+var trainedClassifier_RF2 = ee.Classifier.smileRandomForest(200).train({
+  features: train_set,
+  classProperty: 'landcover',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+  
+var class_img4 = aaa.select(bands).clip(local_grid).classify(trainedClassifier_RF2).reproject({
+                                                                            crs: 'EPSG:4326',
+                                                                            scale: 10
+                                                                          }); 
+class_img4 = class_img4.multiply(100);
+class_img4 = class_img4.uint8();
+
+
+// RF3
+var trainedClassifier_RF3 = ee.Classifier.smileRandomForest(100).train({
+  features: train_set,
+  classProperty: 'landcover',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+  
+var class_img5 = aaa.select(bands).clip(local_grid).classify(trainedClassifier_RF3).reproject({
+                                                                            crs: 'EPSG:4326',
+                                                                            scale: 10
+                                                                          }); 
+class_img5 = class_img5.multiply(100);
+class_img5 = class_img5.uint8();
+
+
+// RF4
+var trainedClassifier_RF4 = ee.Classifier.smileRandomForest(100).train({
+  features: train_set,
+  classProperty: 'landcover',
+  inputProperties: bands
+}).setOutputMode('PROBABILITY');
+
+
+var class_img6 = aaa.select(bands).clip(local_grid).classify(trainedClassifier_RF4).reproject({
+                                                                            crs: 'EPSG:4326',
+                                                                            scale: 10
+                                                                          });
+class_img6 = class_img6.multiply(100);
+class_img6 = class_img6.uint8();
+
+
+
+var finalCol = ee.ImageCollection.fromImages([class_img1, class_img2, class_img3, class_img4, class_img5, class_img6, class_img7]);
+var class_img = finalCol.mean();
+
+
+
+ls.push(ee.Image(class_img));
+  
+
+var classified = ee.ImageCollection(ls).mosaic();
+
+ls = null;
+var vis_rf = {
+  'min': 0,
+  'max': 1,
+  'palette': ['yellow', 'blue']
+};
+
+
+Map.addLayer(classified.select('classification').gte(50).selfMask().clip(roi), vis_rf, 'classified');
+Map.addLayer(classified.clip(roi), null, 'classified');
+
+
+
